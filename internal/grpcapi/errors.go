@@ -12,6 +12,8 @@ import (
 
 // rejectionReasons maps each record-level validation error to its stable
 // contract code. The client decides only by this code, never by message text.
+// A record error without a code here (ErrInvalidText, ErrInvalidTimestamp) is
+// still rejected as a record, with REJECTION_REASON_UNSPECIFIED.
 var rejectionReasons = []struct {
 	err    error
 	reason ingestv1.RejectionReason
