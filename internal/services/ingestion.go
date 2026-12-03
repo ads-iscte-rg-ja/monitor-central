@@ -2,7 +2,6 @@ package services
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -111,8 +110,8 @@ func prepareMachineStat(hostID int64, request *models.MachineStatsRequest, now t
 	if collected.IsZero() {
 		collected = now
 	}
-	if collected.After(now) {
-		return nil, models.ErrFutureTimestamp
+	if err := eventTime(collected, now); err != nil {
+		return nil, err
 	}
 	if request.ID < 0 {
 		return nil, models.ErrMissingStatID
@@ -177,15 +176,17 @@ func prepareErrorLog(hostID int64, input models.ErrorLogInput, now time.Time) (*
 	if len(app) > 200 || len(env) > 100 || len(input.Message) > 16384 || (input.StackTrace != nil && len(*input.StackTrace) > 65536) || len(input.Metadata) > 32768 {
 		return nil, models.ErrFieldTooLarge
 	}
-	if len(input.Metadata) > 0 && !json.Valid(input.Metadata) {
-		return nil, models.ErrInvalidMetadata
+	// What PostgreSQL refuses would fail the batch as an internal error on
+	// every retry: it is a record error instead (storable.go).
+	if err := storableErrorText(app, env, input); err != nil {
+		return nil, err
 	}
 	created := input.CreatedAt
 	if created.IsZero() {
 		created = now
 	}
-	if created.After(now) {
-		return nil, models.ErrFutureTimestamp
+	if err := eventTime(created, now); err != nil {
+		return nil, err
 	}
 	source := input.ID
 	return &models.ErrorLog{SourceID: &source, HostID: hostID, AppName: app, Environment: env, Level: level, Message: input.Message, StackTrace: input.StackTrace, Metadata: input.Metadata, CreatedAt: created}, nil

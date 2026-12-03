@@ -170,3 +170,59 @@ func TestErrorMetadataMustBeValidJSON(t *testing.T) {
 		t.Fatalf("invalid metadata must be its own record-level error, got %v", err)
 	}
 }
+
+// What PostgreSQL refuses must be a record error, which the agent quarantines:
+// left to the insert, it fails the batch as Internal, which the agent retries
+// forever.
+func TestErrorsPostgreSQLCannotStoreAreRecordErrors(t *testing.T) {
+	stack := "frame\x00"
+	for _, test := range []struct {
+		name   string
+		change func(*models.ErrorLogInput)
+		want   error
+	}{
+		{"NUL in message", func(l *models.ErrorLogInput) { l.Message = "boom\x00" }, models.ErrInvalidText},
+		{"NUL in app", func(l *models.ErrorLogInput) { l.AppName = "app\x00" }, models.ErrInvalidText},
+		{"NUL in environment", func(l *models.ErrorLogInput) { l.Environment = "pr\x00od" }, models.ErrInvalidText},
+		{"NUL in stack trace", func(l *models.ErrorLogInput) { l.StackTrace = &stack }, models.ErrInvalidText},
+		{"NUL escape", func(l *models.ErrorLogInput) { l.Metadata = []byte(`{"k":"\u0000"}`) }, models.ErrInvalidMetadata},
+		{"NUL escape in a key", func(l *models.ErrorLogInput) { l.Metadata = []byte(`{"\u0000":1}`) }, models.ErrInvalidMetadata},
+		{"lone high surrogate", func(l *models.ErrorLogInput) { l.Metadata = []byte(`{"k":"\ud800"}`) }, models.ErrInvalidMetadata},
+		{"lone low surrogate", func(l *models.ErrorLogInput) { l.Metadata = []byte(`["\udc00"]`) }, models.ErrInvalidMetadata},
+		{"high surrogate twice", func(l *models.ErrorLogInput) { l.Metadata = []byte(`["\ud800𐀀"]`) }, models.ErrInvalidMetadata},
+		{"number too large", func(l *models.ErrorLogInput) { l.Metadata = []byte(`{"n":1e131072}`) }, models.ErrInvalidMetadata},
+		{"number too precise", func(l *models.ErrorLogInput) { l.Metadata = []byte(`{"n":1e-16384}`) }, models.ErrInvalidMetadata},
+		{"year zero", func(l *models.ErrorLogInput) { l.CreatedAt = time.Date(0, 1, 1, 0, 0, 0, 0, time.UTC) }, models.ErrInvalidTimestamp},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			repo := &fakeIngestionRepository{}
+			entry := models.ErrorLogInput{ID: 3, AppName: "app", Environment: "prod", Level: "ERROR", Message: "boom"}
+			test.change(&entry)
+			_, _, err := NewIngestionService(repo).IngestErrors(context.Background(), 7, &models.ErrorLogsRequest{Errors: []models.ErrorLogInput{entry}})
+			var record *models.RecordValidationError
+			if !errors.As(err, &record) || record.SourceID != 3 || !errors.Is(err, test.want) || len(repo.logs) != 0 {
+				t.Fatalf("want record error %v, got %v (stored %d)", test.want, err, len(repo.logs))
+			}
+		})
+	}
+	stat := &models.MachineStatsRequest{ID: 1, CPUPercent: 1, RAMUsedMB: 1, RAMTotalMB: 2, DiskUsedGB: 1, DiskTotalGB: 2,
+		CollectedAt: time.Date(-1, 1, 1, 0, 0, 0, 0, time.UTC)}
+	if _, err := prepareMachineStat(7, stat, time.Now()); !errors.Is(err, models.ErrInvalidTimestamp) {
+		t.Fatalf("statistics before year 1: %v", err)
+	}
+}
+
+func TestErrorMetadataPostgreSQLStoresIsAccepted(t *testing.T) {
+	for _, metadata := range []string{
+		`{"escaped":"\\u0000 is text, not a NUL"}`,
+		`{"pair":"😀","plain":"é\n\"quoted\""}`,
+		`{"n":[0,-0,12.5e-3,1E+3,1e131071,1e-16383,-12345678901234567890]}`,
+		`[true,false,null,{"a":"b"}]`,
+	} {
+		repo := &fakeIngestionRepository{}
+		entry := models.ErrorLogInput{ID: 1, AppName: "app", Environment: "prod", Level: "ERROR", Message: "boom", Metadata: []byte(metadata)}
+		if _, _, err := NewIngestionService(repo).IngestErrors(context.Background(), 7, &models.ErrorLogsRequest{Errors: []models.ErrorLogInput{entry}}); err != nil {
+			t.Fatalf("%s refused: %v", metadata, err)
+		}
+	}
+}

@@ -171,6 +171,13 @@ func TestInvalidRecordIsIdentifiedByAStableReason(t *testing.T) {
 	badMetadata.MetadataJson = "{"
 	noLevel := errorLog(5)
 	noLevel.Level = ingestv1.LogLevel_LOG_LEVEL_UNSPECIFIED
+	// PostgreSQL refuses these: a record error, never Internal (retried forever).
+	nulEscape := errorLog(6)
+	nulEscape.MetadataJson = `{"k":"\u0000"}`
+	nulText := errorLog(7)
+	nulText.Message = "boom\x00"
+	yearZero := errorLog(8)
+	yearZero.CreatedAt = timestamppb.New(time.Date(0, 1, 1, 0, 0, 0, 0, time.UTC))
 
 	for _, test := range []struct {
 		name   string
@@ -194,6 +201,18 @@ func TestInvalidRecordIsIdentifiedByAStableReason(t *testing.T) {
 			_, err := c.IngestErrors(context.Background(), &ingestv1.IngestErrorsRequest{Errors: []*ingestv1.ErrorLog{noLevel}})
 			return err
 		}, 5, ingestv1.RejectionReason_REJECTION_REASON_INVALID_LOG_LEVEL},
+		{"metadata PostgreSQL refuses", func(c ingestv1.IngestServiceClient) error {
+			_, err := c.IngestErrors(context.Background(), &ingestv1.IngestErrorsRequest{Errors: []*ingestv1.ErrorLog{nulEscape}})
+			return err
+		}, 6, ingestv1.RejectionReason_REJECTION_REASON_INVALID_METADATA},
+		{"NUL in text", func(c ingestv1.IngestServiceClient) error {
+			_, err := c.IngestErrors(context.Background(), &ingestv1.IngestErrorsRequest{Errors: []*ingestv1.ErrorLog{nulText}})
+			return err
+		}, 7, ingestv1.RejectionReason_REJECTION_REASON_UNSPECIFIED},
+		{"time before year 1", func(c ingestv1.IngestServiceClient) error {
+			_, err := c.IngestErrors(context.Background(), &ingestv1.IngestErrorsRequest{Errors: []*ingestv1.ErrorLog{yearZero}})
+			return err
+		}, 8, ingestv1.RejectionReason_REJECTION_REASON_UNSPECIFIED},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			repo := &fakeRepo{}
