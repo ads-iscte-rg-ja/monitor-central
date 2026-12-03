@@ -1,19 +1,22 @@
 package services
 
 import (
-	"encoding/json"
 	"strconv"
 	"strings"
-	"time"
-
-	"monitor-central/internal/models"
 )
 
-// The error_logs table keeps the text of an error as text and its metadata as
-// jsonb, and PostgreSQL refuses values that Go and protobuf accept. Left to the
-// insert, such a record fails the whole batch as an internal error, which the
-// agent retries forever, so it would block every error behind it. Ingestion
-// rejects it as a record instead, which the agent quarantines.
+// Central stores the text of an error as PostgreSQL text and its metadata as
+// jsonb, and both refuse values that Go and protobuf accept. Central's insert
+// then fails as an internal error, which the remote retries forever, so one
+// such record would block every error queued behind it. Both sides check it
+// first and refuse it as an invalid record: the remote's agent API answers
+// INVALID_ARGUMENT and its sender quarantines it, and central's ingestion
+// rejects it as a record error.
+//
+// This file is the same in monitor-remote (internal/validation) and
+// monitor-central (internal/services), apart from the package clause, so the
+// two sides cannot disagree on a record: monitor-platform's conformance
+// workflow compares them (job regras-texto).
 
 // Limits of PostgreSQL's numeric type, which holds the numbers of a jsonb
 // value: digits before and after the decimal point, written without exponent.
@@ -28,34 +31,6 @@ const (
 	closingQuote = -2
 )
 
-// storableErrorText checks what PostgreSQL must store of an error's text.
-func storableErrorText(app, env string, input models.ErrorLogInput) error {
-	if len(input.Metadata) > 0 && (!json.Valid(input.Metadata) || !storableJSON(input.Metadata)) {
-		return models.ErrInvalidMetadata
-	}
-	stack := ""
-	if input.StackTrace != nil {
-		stack = *input.StackTrace
-	}
-	if hasNUL(app, env, input.Message, stack) {
-		return models.ErrInvalidText
-	}
-	return nil
-}
-
-// eventTime checks when a record says it happened: never in the future, and
-// within what timestamptz accepts as the repositories write it (RFC 3339),
-// which refuses years before 1.
-func eventTime(t, now time.Time) error {
-	switch {
-	case t.After(now):
-		return models.ErrFutureTimestamp
-	case t.Year() < 1:
-		return models.ErrInvalidTimestamp
-	}
-	return nil
-}
-
 // hasNUL reports whether a value holds the NUL character, which text refuses.
 func hasNUL(values ...string) bool {
 	for _, value := range values {
@@ -66,43 +41,48 @@ func hasNUL(values ...string) bool {
 	return false
 }
 
-// storableJSON reports whether jsonb accepts raw, which must be valid JSON:
-// no \u0000 escape, no unpaired UTF-16 surrogate escape, and every number
-// within numeric.
-func storableJSON(raw []byte) bool {
+// storableJSON returns why jsonb would refuse raw, or "" if it accepts it:
+// a \u0000 escape, an unpaired UTF-16 surrogate escape, or a number outside
+// numeric. raw must be valid JSON (json.Valid).
+func storableJSON(raw []byte) string {
 	for i := 0; i < len(raw); i++ {
-		ok := true
+		var problem string
 		switch c := raw[i]; {
 		case c == '"':
-			i, ok = jsonString(raw, i+1)
+			i, problem = jsonString(raw, i+1)
 		case c == '-' || isDigit(c):
-			i, ok = jsonNumber(raw, i)
+			i, problem = jsonNumber(raw, i)
 			i-- // the loop moves past the number's last byte
 		}
-		if !ok {
-			return false
+		if problem != "" {
+			return problem
 		}
 	}
-	return true
+	return ""
 }
 
 // jsonString checks the string whose content starts at i and returns the
 // index of its closing quote.
-func jsonString(raw []byte, i int) (int, bool) {
+func jsonString(raw []byte, i int) (int, string) {
 	highSurrogate := false
 	for ; i < len(raw); i++ {
 		code, last, ok := codeAt(raw, i)
-		lowSurrogate := code >= 0xDC00 && code <= 0xDFFF
-		if !ok || code == 0 || highSurrogate != lowSurrogate {
-			return last, false
+		if !ok {
+			return last, "metadata is not valid JSON"
 		}
-		if code == closingQuote {
-			return last, true
+		if lowSurrogate := code >= 0xDC00 && code <= 0xDFFF; highSurrogate != lowSurrogate {
+			return last, "metadata has an unpaired UTF-16 surrogate escape"
 		}
 		highSurrogate = code >= 0xD800 && code <= 0xDBFF
+		switch code {
+		case 0:
+			return last, `metadata has a \u0000 escape`
+		case closingQuote:
+			return last, ""
+		}
 		i = last
 	}
-	return i, true
+	return i, ""
 }
 
 // codeAt reads the string content at i: the code of a \u escape, closingQuote
@@ -125,7 +105,7 @@ func codeAt(raw []byte, i int) (code, last int, ok bool) {
 
 // jsonNumber checks the number that starts at i and returns the index of the
 // byte after it.
-func jsonNumber(raw []byte, i int) (int, bool) {
+func jsonNumber(raw []byte, i int) (int, string) {
 	if raw[i] == '-' {
 		i++
 	}
@@ -141,7 +121,10 @@ func jsonNumber(raw []byte, i int) (int, bool) {
 	if i < len(raw) && (raw[i] == 'e' || raw[i] == 'E') {
 		exponent, i = jsonExponent(raw, i+1)
 	}
-	return i, integer+exponent <= maxNumericIntegerDigits && fraction-exponent <= maxNumericFractionDigits
+	if integer+exponent > maxNumericIntegerDigits || fraction-exponent > maxNumericFractionDigits {
+		return i, "metadata has a number outside PostgreSQL's numeric range"
+	}
+	return i, ""
 }
 
 // jsonExponent reads the exponent that starts at i, after the 'e', and
