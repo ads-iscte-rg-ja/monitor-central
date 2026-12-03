@@ -2,6 +2,7 @@ package services
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -190,6 +191,36 @@ func prepareErrorLog(hostID int64, input models.ErrorLogInput, now time.Time) (*
 	}
 	source := input.ID
 	return &models.ErrorLog{SourceID: &source, HostID: hostID, AppName: app, Environment: env, Level: level, Message: input.Message, StackTrace: input.StackTrace, Metadata: input.Metadata, CreatedAt: created}, nil
+}
+
+// storableErrorText checks what PostgreSQL must store of an error's text
+// (storable.go): left to the insert, a refused value would fail the batch as an
+// internal error on every retry.
+func storableErrorText(app, env string, input models.ErrorLogInput) error {
+	if len(input.Metadata) > 0 && (!json.Valid(input.Metadata) || storableJSON(input.Metadata) != "") {
+		return models.ErrInvalidMetadata
+	}
+	stack := ""
+	if input.StackTrace != nil {
+		stack = *input.StackTrace
+	}
+	if hasNUL(app, env, input.Message, stack) {
+		return models.ErrInvalidText
+	}
+	return nil
+}
+
+// eventTime checks when a record says it happened: never in the future, and
+// within what timestamptz accepts as the repositories write it (RFC 3339),
+// which refuses years before 1.
+func eventTime(t, now time.Time) error {
+	switch {
+	case t.After(now):
+		return models.ErrFutureTimestamp
+	case t.Year() < 1:
+		return models.ErrInvalidTimestamp
+	}
+	return nil
 }
 
 func finite(value float64) bool { return !math.IsNaN(value) && !math.IsInf(value, 0) }
