@@ -18,6 +18,6 @@ jobs:
     uses: ads-iscte-rg-ja/monitor-platform/.github/workflows/go-ci.yml@v1
     with:
       integration-packages: ./internal/integration
-      # false: o lint e o quality gate do Sonar só reportam; true: bloqueiam o PR (TE1).
-      lint-blocking: false
+      # true: as issues novas do lint e o quality gate do Sonar bloqueiam o PR (TE1).
+      lint-blocking: true
     secrets: inherit
