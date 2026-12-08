@@ -19,11 +19,11 @@ import (
 )
 
 // TestAV2MeasureProbeCycle measures the health probes with 1,000 hosts, half of
-// them hanging past the probe timeout (plan §3, AV2; ADR-0013). It runs the job
+// them hanging past the probe timeout (AV2; ADR-0013). It runs the job
 // as production does (one iteration per tick, real 5 s timeout) for
 // MONITOR_MEDIR_AV2_DURACAO (default 3m), so it only runs with MONITOR_MEDIR_AV2=1.
-// The endpoints record when each host is probed. The baseline before ADR-0013
-// (one sweep of every host) is in docs/metrics/iter-6/av2-antes.txt.
+// The endpoints record when each host is probed. The first version of the job
+// (one sweep of every host) was measured in docs/metrics/iter-6/av2-antes.txt.
 //
 // AV2: a host that stops answering raises the host_offline alert within its
 // threshold + 60 s. unavailable_since is the start of the first failed probe, and
